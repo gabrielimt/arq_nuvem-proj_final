@@ -4,28 +4,42 @@ const { Server } = require('socket.io');
 const { Kafka } = require('kafkajs');
 const client = require('prom-client');
 const { Pool } = require('pg');
+const os = require('os');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
+const PORT = process.env.PORT || 3000;
+const INSTANCE_NAME = process.env.INSTANCE_NAME || os.hostname();
+const KAFKA_BROKER = process.env.KAFKA_BROKER || 'localhost:9092';
+const KAFKA_GROUP_ID =
+  process.env.KAFKA_GROUP_ID || `chat-group-${INSTANCE_NAME}`;
+
 // Configuração do PostgreSQL
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgres://chatuser:chatpassword@localhost:5432/chatdb'
+  connectionString:
+    process.env.DATABASE_URL ||
+    'postgres://chatuser:chatpassword@localhost:5432/chatdb'
 });
 
 async function initDB() {
-  let retries = 10;
+  let retries = 15;
   while (retries > 0) {
     try {
       await pool.query(`
         CREATE TABLE IF NOT EXISTS user_logins (
           id SERIAL PRIMARY KEY,
           username VARCHAR(100) NOT NULL,
-          login_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+          login_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          instance_name VARCHAR(100)
         );
       `);
-      console.log('Tabela user_logins verificada/criada com sucesso no PostgreSQL.');
+      await pool.query(`
+        ALTER TABLE user_logins
+        ADD COLUMN IF NOT EXISTS instance_name VARCHAR(100);
+      `);
+      console.log(`[${INSTANCE_NAME}] Tabela user_logins verificada/criada com sucesso no PostgreSQL.`);
       break;
     } catch (err) {
       retries--;
@@ -59,10 +73,17 @@ const activeUsersGauge = new client.Gauge({
 
 app.use(express.static('public'));
 
+// Endpoint de Health Check para o Application Load Balancer (ALB)
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'ok', instance: INSTANCE_NAME });
+});
+
 // Endpoint para consultar logins registrados no PostgreSQL
 app.get('/api/logins', async (req, res) => {
   try {
-    const result = await pool.query('SELECT id, username, login_time FROM user_logins ORDER BY login_time DESC LIMIT 50');
+    const result = await pool.query(
+      'SELECT id, username, login_time, instance_name FROM user_logins ORDER BY login_time DESC LIMIT 50'
+    );
     res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: 'Erro ao consultar logins no banco de dados' });
@@ -77,35 +98,58 @@ app.get('/metrics', async (req, res) => {
 
 // Configuração do Kafka
 const kafka = new Kafka({
-  clientId: 'chat-app',
-  brokers: [process.env.KAFKA_BROKER || 'localhost:9092']
+  clientId: `chat-app-${INSTANCE_NAME}`,
+  brokers: [KAFKA_BROKER]
 });
 
 const producer = kafka.producer();
-const consumer = kafka.consumer({ groupId: 'chat-group' });
+const consumer = kafka.consumer({ groupId: KAFKA_GROUP_ID });
 const TOPIC = 'chat-messages';
 
 async function runKafka() {
-  await producer.connect();
-  await consumer.connect();
-  await consumer.subscribe({ topic: TOPIC, fromBeginning: true });
+  let connected = false;
+  while (!connected) {
+    try {
+      await producer.connect();
+      await consumer.connect();
+      await consumer.subscribe({ topic: TOPIC, fromBeginning: false });
 
-  await consumer.run({
-    eachMessage: async ({ message }) => {
-      const parsedMessage = JSON.parse(message.value.toString());
-      messagesReceivedCounter.inc();
-      io.emit('chat-message', parsedMessage);
-    },
-  });
+      await consumer.run({
+        eachMessage: async ({ message }) => {
+          const parsedMessage = JSON.parse(message.value.toString());
+          messagesReceivedCounter.inc();
+          io.emit('chat-message', parsedMessage);
+        },
+      });
+
+      connected = true;
+      console.log(`[${INSTANCE_NAME}] Conectado ao Kafka (${KAFKA_BROKER}) no tópico ${TOPIC}.`);
+    } catch (err) {
+      console.error(`[${INSTANCE_NAME}] Kafka ainda indisponível (${err.message}). Tentando novamente em 4s...`);
+      await new Promise((res) => setTimeout(res, 4000));
+    }
+  }
+}
+
+async function saveLogin(username) {
+  try {
+    await pool.query(
+      'INSERT INTO user_logins (username, login_time, instance_name) VALUES ($1, NOW(), $2)',
+      [username.trim(), INSTANCE_NAME]
+    );
+    console.log(`[${INSTANCE_NAME}] Login registrado no PostgreSQL: ${username.trim()}`);
+  } catch (err) {
+    console.error('Erro ao salvar login no PostgreSQL:', err);
+  }
 }
 
 io.on('connection', (socket) => {
   activeUsersGauge.inc();
-  console.log('Um usuário se conectou.');
+  console.log(`[${INSTANCE_NAME}] Um usuário se conectou.`);
 
   socket.on('disconnect', () => {
     activeUsersGauge.dec();
-    console.log('Um usuário se desconectou.');
+    console.log(`[${INSTANCE_NAME}] Um usuário se desconectou.`);
   });
 
   // Registra o login do usuário no PostgreSQL na primeira identificação
@@ -150,6 +194,6 @@ initDB()
   .then(() => runKafka())
   .catch(console.error);
 
-server.listen(3000, () => {
-  console.log('Servidor rodando na porta 3000');
+server.listen(PORT, () => {
+  console.log(`[${INSTANCE_NAME}] Servidor rodando na porta ${PORT}`);
 });

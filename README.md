@@ -1,49 +1,60 @@
 # Hiper Chat Local
 
-## Arquitetura do Sistema
+## Arquitetura do Sistema (AWS EC2 t2.medium + ALB + Disaster Recovery)
 
 ```mermaid
-graph TD
-    User["Navegador Web <br/>(Front-end / HTML5 + WebSockets)"] -->|"WebSockets (Socket.io)<br/>porta 3000"| ChatApp
+flowchart TB
+    Users["Usuários Web<br/>(HTTP / WebSockets)"] --> ALB["Application Load Balancer (ALB)<br/>Multi-AZ | Health Check: /health<br/>Idle Timeout: 120s–300s"]
 
-    subgraph Docker_Network ["Rede Docker Compose"]
-        ChatApp["chat-app (Node.js)<br/>- Servidor Express<br/>- Produtor/Consumidor Kafka<br/>- Coletor de Métricas (/metrics)"]
-        Postgres[("PostgreSQL<br/>(chatdb)<br/>- Tabela: user_logins<br/>- Porta: 5432")]
-        Zookeeper["Zookeeper<br/>(Coordenação)"]
-        Kafka["Apache Kafka<br/>(Broker de Mensagens<br/>Tópico: chat-messages)<br/>- Porta: 9092 / 29092"]
-        KafkaExporter["Kafka Exporter<br/>(Métricas Kafka)<br/>- Porta: 9308"]
-        Prometheus["Prometheus<br/>(Coletor de Séries Temporais)<br/>- Porta: 9090"]
-        Grafana["Grafana<br/>(Dashboard de Monitoramento)<br/>- Porta: 3001"]
+    subgraph VPC ["VPC AWS - Duas Instâncias t2.medium (30 GB EBS cada)"]
+        subgraph AZ1 ["Availability Zone A"]
+            EC2_1["EC2 #1 - t2.medium (Primária)<br/>• chat-app (:3000)<br/>• kafka + zookeeper + kafka-exporter (:9308)<br/>• prometheus (:9090) + grafana (:3001)<br/>• PostgreSQL Ativo (:5432)"]
+        end
 
-        ChatApp -->|"Insere Login / Horário"| Postgres
-        ChatApp -->|"Publica / Consome Mensagens"| Kafka
-        Kafka -->|"Coordenação"| Zookeeper
-        KafkaExporter -->|"Lê métricas do cluster"| Kafka
-        Prometheus -->|"Scrape /metrics"| ChatApp
-        Prometheus -->|"Scrape porta 9308"| KafkaExporter
-        Grafana -->|"Consulta Prometheus"| Prometheus
+        subgraph AZ2 ["Availability Zone B"]
+            EC2_2["EC2 #2 - t2.medium (Secundária)<br/>• chat-app (:3000)<br/>• kafka + zookeeper + kafka-exporter (:9308)<br/>• prometheus (:9090) + grafana (:3001)<br/>• PostgreSQL Standby / Failover (:5432)"]
+        end
     end
 
-    Admin["Administrador"] -->|"Acessa Dashboard<br/>porta 3001"| Grafana
+    ALB -->|":3000"| EC2_1
+    ALB -->|":3000"| EC2_2
+    EC2_2 -->|"DATABASE_URL via IP Privado (:5432)"| EC2_1
+    EC2_2 -.->|"Failover / Contingência em caso de queda da EC2 #1"| EC2_2
 ```
 
 ## Como Executar
 
+### Execução Local
 1. Pare e remova os containers antigos:
    ```bash
    docker compose down
    ```
-2. Suba a nova arquitetura completa:
+2. Suba a arquitetura completa:
    ```bash
    docker compose up --build -d
    ```
 
+### Execução na AWS (Duas Instâncias EC2 `t2.medium` com 30 GB EBS + ALB)
+1. **EC2 #1 (PostgreSQL Primário):**
+   * Copie `.env.example` para `.env` e configure `INSTANCE_NAME=ec2-1` e `DATABASE_URL=postgres://chatuser:chatpassword@postgres:5432/chatdb`.
+   * No Security Group da EC2 #1, libere a porta `5432` apenas para o IP privado da EC2 #2.
+   * Suba os containers: `docker compose up --build -d`.
+2. **EC2 #2 (Réplica / Failover):**
+   * Copie `.env.example` para `.env` e configure `INSTANCE_NAME=ec2-2` e `DATABASE_URL=postgres://chatuser:chatpassword@<IP_PRIVADO_EC2_1>:5432/chatdb`.
+   * Suba os containers: `docker compose up --build -d`.
+3. **Application Load Balancer (ALB):**
+   * Crie um Target Group na porta `3000` com Health Check em `/health` registrando as duas instâncias EC2.
+   * Associe o Target Group a um ALB Internet-facing em duas Availability Zones e ajuste o *Idle timeout* (120s–300s) para WebSockets.
+4. **Disaster Recovery (DR):**
+   * Em caso de falha na EC2 #1, altere `DATABASE_URL` na EC2 #2 para `postgres://chatuser:chatpassword@postgres:5432/chatdb` e execute `docker compose up -d chat-app`.
+
 ## URLs e Acessos
 
-- **Chat Web:** `http://localhost:3000`
-- **API de Logins Registrados (PostgreSQL):** `http://localhost:3000/api/logins`
-- **Grafana Dashboard:** `http://localhost:3001` (Usuário: `admin` | Senha: `admin`)
-- **Prometheus:** `http://localhost:9090`
+- **Chat Web:** `http://<DNS-DO-ALB>` ou `http://localhost:3000`
+- **Health Check (ALB):** `http://<DNS-DO-ALB>/health`
+- **API de Logins Registrados (PostgreSQL):** `http://<DNS-DO-ALB>/api/logins` ou `http://localhost:3000/api/logins`
+- **Grafana Dashboard:** `http://<IP-EC2>:3001` ou `http://localhost:3001` (Usuário: `admin` | Senha: `admin`)
+- **Prometheus:** `http://<IP-EC2>:9090` ou `http://localhost:9090`
 - **PostgreSQL:** `localhost:5432` (Database: `chatdb` | Usuário: `chatuser` | Senha: `chatpassword`)
 
 ## Matriz RACI da Equipe

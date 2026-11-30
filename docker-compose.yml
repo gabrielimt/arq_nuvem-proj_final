@@ -4,6 +4,9 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      KAFKA_HEAP_OPTS: "-Xmx256m -Xms128m"
+    mem_limit: 400m
+    restart: unless-stopped
 
   kafka:
     image: confluentinc/cp-kafka:7.3.0
@@ -12,21 +15,35 @@ services:
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_HOST://kafka:29092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 25s
+    depends_on:
+      - zookeeper
+    mem_limit: 900m
+    restart: unless-stopped
 
   postgres:
     image: postgres:15-alpine
     environment:
-      POSTGRES_USER: chatuser
-      POSTGRES_PASSWORD: chatpassword
-      POSTGRES_DB: chatdb
+      POSTGRES_USER: ${POSTGRES_USER:-chatuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chatpassword}
+      POSTGRES_DB: ${POSTGRES_DB:-chatdb}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    mem_limit: 512m
+    restart: unless-stopped
 
   kafka-exporter:
     image: danielqsj/kafka-exporter:latest
@@ -35,17 +52,23 @@ services:
       - "9308:9308"
     depends_on:
       - kafka
+    mem_limit: 256m
+    restart: unless-stopped
 
   chat-app:
     build: .
     ports:
       - "3000:3000"
     environment:
+      - PORT=3000
+      - INSTANCE_NAME=${INSTANCE_NAME:-ec2-node}
       - KAFKA_BROKER=kafka:29092
-      - DATABASE_URL=postgres://chatuser:chatpassword@postgres:5432/chatdb
+      - DATABASE_URL=${DATABASE_URL:-postgres://chatuser:chatpassword@postgres:5432/chatdb}
     depends_on:
       - kafka
       - postgres
+    mem_limit: 512m
+    restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:latest
@@ -56,18 +79,22 @@ services:
     depends_on:
       - chat-app
       - kafka-exporter
+    mem_limit: 512m
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:latest
     ports:
       - "3001:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning
     depends_on:
       - prometheus
+    mem_limit: 384m
+    restart: unless-stopped
 
 volumes:
   postgres_data:

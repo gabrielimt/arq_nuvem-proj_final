@@ -36,6 +36,9 @@
         #userColor::-moz-color-swatch { border: 0; border-radius: 50%; box-shadow: 0 0 0 2px #fff, 0 0 0 3px #e4e7ef; }
         .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
         #messageInput { flex: 1; min-width: 80px; }
+        #sendStatus { min-height: 0; margin: 8px 2px 0; color: #a33e4c; font-size: 13px; }
+        #sendStatus:empty { display: none; }
+        button:disabled { opacity: .65; cursor: wait; transform: none; }
         button { min-height: 48px; padding: 0 22px; border: 0; border-radius: 13px; color: #fff; background: linear-gradient(135deg, #7169e8, #554dcc); box-shadow: 0 6px 14px rgba(99,91,219,.22); font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; transition: transform .16s, box-shadow .16s, filter .16s; }
         button:hover { transform: translateY(-1px); box-shadow: 0 9px 18px rgba(99,91,219,.28); filter: brightness(1.04); }
         button:active { transform: translateY(0); }
@@ -88,6 +91,7 @@
                 <button>Enviar</button>
             </div>
         </form>
+        <p id="sendStatus" role="status" aria-live="polite"></p>
     </div>
 
     <script src="/socket.io/socket.io.js"></script>
@@ -99,6 +103,8 @@
         const userColor = document.getElementById('userColor');
         const messages = document.getElementById('messages');
         const themeToggle = document.getElementById('themeToggle');
+        const sendStatus = document.getElementById('sendStatus');
+        const sendButton = form.querySelector('button[type="submit"], button:not([type])');
         let userLocked = false;
 
         function setNightMode(enabled) {
@@ -155,14 +161,26 @@
             e.preventDefault();
             if (input.value && user.value.trim() !== '') {
                 lockUserAndRegisterLogin();
-                socket.emit('chat-message', {
+                const text = input.value;
+                sendButton.disabled = true;
+                sendStatus.textContent = '';
+                socket.timeout(15000).emit('chat-message', {
                     user: user.value.trim(),
-                    text: input.value,
+                    text,
                     time: new Date().toLocaleTimeString(),
                     color: userColor.value
+                }, (timeoutError, response) => {
+                    sendButton.disabled = false;
+                    if (timeoutError || !response || !response.ok) {
+                        sendStatus.textContent = response && response.error
+                            ? response.error
+                            : 'Não foi possível confirmar o envio. Tente novamente.';
+                        input.focus();
+                        return;
+                    }
+                    input.value = '';
+                    input.focus();
                 });
-                input.value = '';
-                input.focus();
             }
         });
 

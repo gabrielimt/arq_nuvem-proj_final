@@ -84,19 +84,37 @@ const kafka = new Kafka({
 const producer = kafka.producer();
 const consumer = kafka.consumer({ groupId: 'chat-group' });
 const TOPIC = 'chat-messages';
+let producerConnected = false;
+
+const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function runKafka() {
-  await producer.connect();
-  await consumer.connect();
-  await consumer.subscribe({ topic: TOPIC, fromBeginning: true });
+  while (true) {
+    try {
+      if (!producerConnected) {
+        await producer.connect();
+        producerConnected = true;
+      }
+      await consumer.connect();
+      await consumer.subscribe({ topic: TOPIC, fromBeginning: true });
 
-  await consumer.run({
-    eachMessage: async ({ message }) => {
-      const parsedMessage = JSON.parse(message.value.toString());
-      messagesReceivedCounter.inc();
-      io.emit('chat-message', parsedMessage);
-    },
-  });
+      await consumer.run({
+        eachMessage: async ({ message }) => {
+          const parsedMessage = JSON.parse(message.value.toString());
+          messagesReceivedCounter.inc();
+          io.emit('chat-message', parsedMessage);
+        },
+      });
+      console.log('Conectado ao Kafka e ouvindo mensagens.');
+      return;
+    } catch (err) {
+      console.error('Kafka ainda indisponível; nova tentativa em 5 segundos:', err.message);
+      producerConnected = false;
+      await producer.disconnect().catch(() => {});
+      await consumer.disconnect().catch(() => {});
+      await wait(5000);
+    }
+  }
 }
 
 io.on('connection', (socket) => {
@@ -124,7 +142,12 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('chat-message', async (data) => {
+  socket.on('chat-message', async (data, acknowledge = () => {}) => {
+    if (!data || typeof data.text !== 'string' || !data.text.trim() || typeof data.user !== 'string' || !data.user.trim()) {
+      acknowledge({ ok: false, error: 'Mensagem ou nome inválido.' });
+      return;
+    }
+
     if (!socket.hasLoggedIn && data.user && data.user.trim() !== '') {
       socket.hasLoggedIn = true;
       try {
@@ -138,11 +161,34 @@ io.on('connection', (socket) => {
       }
     }
 
-    await producer.send({
-      topic: TOPIC,
-      messages: [{ value: JSON.stringify(data) }],
-    });
-    messagesSentCounter.inc();
+    try {
+      let sent = false;
+      let lastError;
+      for (let attempt = 1; attempt <= 3 && !sent; attempt++) {
+        try {
+          if (!producerConnected) {
+            await producer.connect();
+            producerConnected = true;
+          }
+          await producer.send({
+            topic: TOPIC,
+            messages: [{ value: JSON.stringify(data) }],
+          });
+          sent = true;
+        } catch (err) {
+          lastError = err;
+          producerConnected = false;
+          await producer.disconnect().catch(() => {});
+          if (attempt < 3) await wait(1000 * attempt);
+        }
+      }
+      if (!sent) throw lastError;
+      messagesSentCounter.inc();
+      acknowledge({ ok: true });
+    } catch (err) {
+      console.error('Falha ao enviar mensagem ao Kafka:', err);
+      acknowledge({ ok: false, error: 'Não foi possível enviar a mensagem. Tente novamente.' });
+    }
   });
 });
 

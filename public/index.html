@@ -96,7 +96,9 @@
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
-        const socket = io();
+        // O balanceador encaminha cada conexão WebSocket para um único servidor.
+        // Forçar WebSocket evita que o polling inicial caia em outra instância.
+        const socket = io({ transports: ['websocket'] });
         const form = document.getElementById('form');
         const input = document.getElementById('messageInput');
         const user = document.getElementById('user');
